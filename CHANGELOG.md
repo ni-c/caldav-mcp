@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      marker last in the file so the link definitions come along. -->
 <!-- #region changelog -->
 
-## [Unreleased]
+## [0.2.2] - 2026-12-08
 
 ### Fixed
 
@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   included; it now skips what the XML parser skips — CDATA sections, comments,
   processing instructions, quoted values — and still refuses every declaration
   the parser would read. Servers that escape the text instead see no change.
+
+[0.2.2]: https://github.com/ni-c/caldav-mcp/releases/tag/v0.2.2
 
 ## [0.2.1] - 2026-11-23
 
