@@ -344,6 +344,37 @@ describe('reading', () => {
     ).toBe(true);
   });
 
+  it('reads a CDATA calendar whose event carries an HTML document (#73)', async () => {
+    // iCloud sends the payload as CDATA, so the HTML alternate description of
+    // a booking invitation arrives as `<!DOCTYPE html>` in plain text. The
+    // DOCTYPE guard used to refuse the whole REPORT over it.
+    await session.close();
+    fake = new FakeCalDav({
+      addresses: ['me@example.net'],
+      calendarData: 'cdata',
+    });
+    fake.install();
+    seedAll();
+    fake.seed(
+      'work',
+      'booking.ics',
+      event([
+        'DTSTART:20260910T180000Z',
+        'DTEND:20260910T200000Z',
+        'SUMMARY:Dinner',
+        'X-ALT-DESC;FMTTYPE=text/html:<!DOCTYPE html><html><body>Table for two</body></html>',
+      ]).replace('UID:fixture@', 'UID:booking@')
+    );
+    session = await connect({ userEmail: 'me@example.net' }, 'accept');
+
+    const listing = await data('list_events', WINDOW);
+    const summaries = (listing.events as { summary?: string }[]).map(
+      (entry) => entry.summary
+    );
+    expect(summaries).toContain('Dinner');
+    expect(summaries).toContain('Standup');
+  });
+
   it('reports the server capabilities it probed for', async () => {
     const info = await data('get_server_info');
     expect(info.dav).toContain('calendar-access');

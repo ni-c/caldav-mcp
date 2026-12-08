@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      marker last in the file so the link definitions come along. -->
 <!-- #region changelog -->
 
+## [Unreleased]
+
+### Fixed
+
+- A calendar served as CDATA, as iCloud does, was refused whole when one event's
+  text contained `<!DOCTYPE` (#73). An HTML description from a booking
+  invitation was enough. The DOCTYPE guard searched the raw response, text
+  included; it now skips what the XML parser skips — CDATA sections, comments,
+  processing instructions, quoted values — and still refuses every declaration
+  the parser would read. Servers that escape the text instead see no change.
+
 ## [0.2.1] - 2026-11-23
 
 ### Fixed

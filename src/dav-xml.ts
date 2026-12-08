@@ -1,4 +1,4 @@
-import { XMLParser } from 'fast-xml-parser';
+import { XMLParser, type X2jOptions } from 'fast-xml-parser';
 
 /**
  * The WebDAV/CalDAV XML layer: request bodies out, multistatus documents in.
@@ -277,13 +277,171 @@ function decode(value: string, lineEndings: LineEndingPolicy): string {
  * The parser below does not process entities, so there is no local expansion
  * exposure. This guard exists so that can never silently change with a parser
  * update, and because a legitimate CalDAV response simply never contains one.
+ *
+ * It used to search the whole body, which also refused a DOCTYPE that was
+ * only text: a server that sends `calendar-data` as CDATA (iCloud does) carries
+ * an HTML description verbatim, `<!DOCTYPE html>` included, and one invitation
+ * like that made the whole calendar unreadable (#73).
+ *
+ * So it now skips what the parser skips, and nothing else. That has to be
+ * the parser's reading rather than the XML specification's, because the two
+ * differ on input a hostile server can send: fast-xml-parser skips quoted
+ * values inside a processing instruction, treats any `<![` as CDATA, starts its
+ * DTD reader on `<!D` alone, and reads a stop node with a lexer of its own.
+ * Checking only the prolog, or stripping CDATA before the old search, both let
+ * a real DOCTYPE through behind a comment that hides the cut
+ * (`<!-- <a --><!DOCTYPE …>`, `<!-- <![CDATA[ --><!DOCTYPE …><!-- ]]> -->`).
+ *
+ * Wherever the two readings could part, the scan gives up skipping and
+ * searches the rest of the document the old way: an unterminated construct
+ * (which the parser refuses anyway), and a stop node whose content is anything
+ * but text and CDATA sections. `test/property.test.ts` holds the invariant
+ * against the real parser with the production options, by counting entries
+ * into its DTD reader (which entity processing does not gate), and
+ * `test/dav-xml.test.ts` pins each lexing rule copied here — the lenient ones
+ * too, such as a closing tag ending at its first `>` — so a parser update that
+ * changes one fails there first.
  */
 export function assertNoDoctype(xml: string, what: string): void {
-  if (/<!(doctype|entity)\b/i.test(xml)) {
+  if (declaresDtd(xml)) {
     throw new Error(
       `${what} returned XML containing a DOCTYPE or ENTITY declaration, ` +
         'which this server refuses to parse.'
     );
+  }
+}
+
+/** The local name of the one stop node, shared with the parser options. */
+const STOP_NODE = 'calendar-data';
+
+/**
+ * `<!D` is where the parser starts reading a DTD; any case of it, and an
+ * `<!ENTITY` outside one, is refused here.
+ */
+const DECLARATION_AT = /<!(?:d|entity)/iy;
+const DECLARATION_ANYWHERE = /<!(?:d|entity)/i;
+
+function declaresDtd(xml: string): boolean {
+  // `indexOf`, sticky patterns and at most one final search, which cannot
+  // backtrack: this runs on a document a server chose the length of, and
+  // `test/linear-time.test.ts` holds the ceiling.
+  const rest = (from: number): boolean =>
+    DECLARATION_ANYWHERE.test(xml.slice(from));
+  let index = 0;
+  for (;;) {
+    const open = xml.indexOf('<', index);
+    if (open === -1) return false;
+    const next = xml.charCodeAt(open + 1);
+    let end: number;
+    if (next === 0x2f) {
+      // `</…>`: the parser takes the first `>`, quotes or not.
+      end = xml.indexOf('>', open);
+    } else if (next === 0x3f) {
+      // `<?…?>`: the parser skips quoted values on the way to `?>`.
+      const close = closingIndex(xml, open + 1, '?>');
+      end = close === -1 ? -1 : close + 1;
+    } else if (next === 0x21 && xml.startsWith('--', open + 2)) {
+      const close = xml.indexOf('-->', open + 4);
+      end = close === -1 ? -1 : close + 2;
+    } else if (next === 0x21 && declarationAt(xml, open)) {
+      return true;
+    } else if (next === 0x21 && xml.charCodeAt(open + 2) === 0x5b) {
+      // Any `<![`, not only `<![CDATA[`, searched from the `<`.
+      const close = xml.indexOf(']]>', open);
+      end = close === -1 ? -1 : close + 2;
+    } else {
+      const close = closingIndex(xml, open + 1, '>');
+      if (close === -1) return rest(open);
+      end = close;
+      const tag = startTag(xml.slice(open + 1, close));
+      if (tag.stop) {
+        const after = stopNodeEnd(xml, close + 1, tag.rawName);
+        if (after === -1) return rest(close + 1);
+        end = after;
+      }
+    }
+    if (end === -1) return rest(open);
+    index = end + 1;
+  }
+}
+
+function declarationAt(xml: string, index: number): boolean {
+  DECLARATION_AT.lastIndex = index;
+  return DECLARATION_AT.test(xml);
+}
+
+/**
+ * Where a start tag or processing instruction ends, the way the parser finds
+ * it: a quoted value is stepped over whole, so a `>` inside one ends nothing.
+ * Returns the index of the first character of `close`, or -1.
+ */
+function closingIndex(xml: string, from: number, close: string): number {
+  const first = close.charCodeAt(0);
+  const second = close.length > 1 ? close.charCodeAt(1) : -1;
+  for (let index = from; index < xml.length; index += 1) {
+    const code = xml.charCodeAt(index);
+    if (code === 0x22 || code === 0x27) {
+      index = xml.indexOf(xml.charAt(index), index + 1);
+      if (index === -1) return -1;
+    } else if (
+      code === first &&
+      (second === -1 || xml.charCodeAt(index + 1) === second)
+    ) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/**
+ * The parser's reading of a start tag's source, as far as stop nodes go.
+ *
+ * The name comparison ignores case, which can only make more elements stop
+ * nodes here than in the parser. That direction is safe: a stop node is held
+ * to text and CDATA below, and on that content both lexers agree. The other
+ * direction is not, which is why self-closing is decided exactly as the
+ * parser decides it.
+ */
+function startTag(source: string): { rawName: string; stop: boolean } {
+  const separator = source.search(/\s/);
+  const rawName = separator === -1 ? source : source.slice(0, separator);
+  const attributes =
+    separator === -1 ? source : source.slice(separator + 1).trimStart();
+  const selfClosing = attributes.endsWith('/');
+  const name = rawName.endsWith('/') ? rawName.slice(0, -1) : rawName;
+  const local = name.slice(name.indexOf(':') + 1);
+  return {
+    rawName,
+    stop: !selfClosing && local.toLowerCase() === STOP_NODE,
+  };
+}
+
+/**
+ * The index of the `>` that closes a stop node, or -1 where the scan cannot
+ * be sure it agrees with the parser.
+ *
+ * Inside a stop node the parser runs a lexer of its own, which reads a
+ * processing instruction and a nested tag differently from the main one. So
+ * only the content every server sends is followed: text, and `<![…]]>`
+ * sections. Anything else hands the rest of the document to the plain search.
+ */
+function stopNodeEnd(xml: string, from: number, rawName: string): number {
+  let index = from;
+  for (;;) {
+    const open = xml.indexOf('<', index);
+    if (open === -1) return -1;
+    const next = xml.charCodeAt(open + 1);
+    if (next === 0x21 && xml.charCodeAt(open + 2) === 0x5b) {
+      const close = xml.indexOf(']]>', open);
+      if (close === -1) return -1;
+      index = close + 3;
+    } else if (next === 0x2f) {
+      const close = xml.indexOf('>', open);
+      if (close === -1) return -1;
+      return xml.slice(open + 2, close).trim() === rawName ? close : -1;
+    } else {
+      return -1;
+    }
   }
 }
 
@@ -319,7 +477,7 @@ export function assertNoDoctype(xml: string, what: string): void {
  * `trimValues: true` does not reach it. {@link unwrapDocumentNode} is where
  * that is paid off.
  */
-const parser = new XMLParser({
+export const PARSER_OPTIONS = {
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
   processEntities: false,
@@ -329,8 +487,10 @@ const parser = new XMLParser({
   trimValues: true,
   isArray: (name) =>
     ['response', 'propstat', 'href', 'comp', 'privilege'].includes(name),
-  stopNodes: ['*.calendar-data'],
-});
+  stopNodes: [`*.${STOP_NODE}`],
+} satisfies X2jOptions;
+
+const parser = new XMLParser(PARSER_OPTIONS);
 
 /** One `<D:response>` of a multistatus, reduced to what this server reads. */
 export interface DavResponse {

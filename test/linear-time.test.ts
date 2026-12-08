@@ -12,7 +12,11 @@ import {
   resourceUrl,
   stripTrailingSlashes,
 } from '../src/calendars.js';
-import { decodeCalendarData, decodeXmlText } from '../src/dav-xml.js';
+import {
+  assertNoDoctype,
+  decodeCalendarData,
+  decodeXmlText,
+} from '../src/dav-xml.js';
 import { resourceNameOf } from '../src/entries.js';
 import { parseEntityId } from '../src/entity-id.js';
 import { redactUrlCredentials } from '../src/redact.js';
@@ -144,6 +148,24 @@ describe('every string walk is linear at its ceiling', () => {
     ],
   ])('%s', (_label, fn) => {
     expect(elapsed(fn)).toBeLessThan(LIMIT_MS);
+  });
+});
+
+describe('the DOCTYPE guard is linear at the multistatus ceiling', () => {
+  it.each([
+    ['CDATA openings', '<![CDATA['],
+    ['comment openings', '<!--'],
+    ['processing instructions', '<?'],
+    ['angle brackets', '<'],
+    ['unclosed quoted attributes', '<x a="'],
+    ['stop nodes', '<calendar-data>'],
+    ['closed stop nodes', '<calendar-data><![CDATA[a]]></calendar-data>'],
+    ['start tags', '<a>'],
+  ])('%s', (_label, unit) => {
+    const xml = `<m>${unit.repeat(Math.ceil((16 * N) / unit.length))}`;
+    expect(elapsed(() => assertNoDoctype(xml, 'a probe'))).toBeLessThan(
+      LIMIT_MS
+    );
   });
 });
 
