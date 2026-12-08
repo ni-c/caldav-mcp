@@ -177,7 +177,8 @@ against whatever encoding is tried next.
 Both formats are parsed from bytes a stranger wrote, and both have a well-known way
 to go wrong.
 
-The XML parser resolves no entities and refuses a `DOCTYPE` outright, so
+The XML parser resolves no entities and refuses a `DOCTYPE` outright (the same
+characters inside a CDATA section are text, and pass), so
 billion-laughs expansion and `<!ENTITY … SYSTEM "file:///etc/passwd">` are not
 defended against — they are not implemented. Because entities are therefore not
 expanded by the parser, they are decoded where a text node becomes a value, and that

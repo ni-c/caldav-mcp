@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { XMLParser } from 'fast-xml-parser';
+
+import { readsDtd } from './dtd-probe.js';
 
 import {
   assertNoDoctype,
@@ -11,6 +14,7 @@ import {
   hrefsOf,
   parseDavError,
   parseMultiStatus,
+  PARSER_OPTIONS,
   privileges,
   propfindBody,
   resourceTypeHas,
@@ -100,6 +104,9 @@ describe('decoding a value out of a response', () => {
   });
 });
 
+const DTD = '<!DOCTYPE m [<!ENTITY e "EXPANDED">]>';
+const refused = (xml: string) => () => assertNoDoctype(xml, 'a probe');
+
 describe('refusing a document with a DTD', () => {
   it('throws for a DOCTYPE or an ENTITY declaration', () => {
     expect(() => assertNoDoctype('<!DOCTYPE x []><x/>', 'a probe')).toThrow(
@@ -107,6 +114,141 @@ describe('refusing a document with a DTD', () => {
     );
     expect(() => assertNoDoctype('<!ENTITY a "b">', 'a probe')).toThrow();
     expect(() => assertNoDoctype('<x/>', 'a probe')).not.toThrow();
+  });
+
+  it.each([
+    ['in the prolog', `${DTD}<m>&e;</m>`],
+    ['inside the root element', `<m>${DTD}<x>&e;</x></m>`],
+    ['after a comment that holds a tag', `<!-- <a -->${DTD}<m>&e;</m>`],
+    [
+      'between comments that fake a CDATA section',
+      `<!-- <![CDATA[ -->${DTD}<!-- ]]> --><m>&e;</m>`,
+    ],
+    [
+      'between attribute values that fake a comment',
+      `<m><x a="<!--"/>${DTD}<y>&e;</y><z b="-->"/></m>`,
+    ],
+    [
+      'after the stop node it closed early',
+      `<m><calendar-data><x/></calendar-data>${DTD}<y>&e;</y></m>`,
+    ],
+    ['in lower case', '<!doctype m><m/>'],
+    [
+      'as the bare `<!D` the parser starts its DTD reader on',
+      '<!Dm [<!ENTITY e "x">]><m/>',
+    ],
+    ['with a name glued on', '<!DOCTYPEm><m/>'],
+    ['as an ENTITY with no DOCTYPE', '<m><!ENTITY e "x"></m>'],
+    ['after an unterminated comment', `<m><!-- ${DTD}</m>`],
+    ['after an unterminated CDATA section', `<m><![CDATA[ ${DTD}</m>`],
+    ['after an unterminated processing instruction', `<?pi ${DTD}<m/>`],
+    ['after an unterminated quote', `<m a="${DTD}<y/>`],
+    [
+      'after a stop node with markup inside',
+      `<m><calendar-data><?pi?></calendar-data><![CDATA[${DTD}]]></m>`,
+    ],
+    [
+      'after a stop node closed by another name',
+      `<m><calendar-data></x><![CDATA[${DTD}]]></calendar-data></m>`,
+    ],
+  ])('refuses a DTD %s', (_label, xml) => {
+    expect(refused(xml)).toThrow(/DOCTYPE or ENTITY/);
+  });
+
+  it.each([
+    ['a CDATA section', `<m><x><![CDATA[${DTD}]]></x></m>`],
+    ['a comment', `<m><!-- ${DTD} --></m>`],
+    ['a processing instruction', `<?pi ${DTD} ?><m/>`],
+    ['an attribute value', `<m a="<!DOCTYPE html>"/>`],
+    ['the `<![` section the parser skips', `<m><![X[ ${DTD} ]]></m>`],
+    [
+      'a CDATA stop node',
+      `<m><C:calendar-data><![CDATA[a]]]]><![CDATA[>${DTD}]]></C:calendar-data></m>`,
+    ],
+    [
+      'a CDATA stop node after an empty one',
+      `<m><calendar-data/><calendar-data><![CDATA[${DTD}]]></calendar-data></m>`,
+    ],
+  ])('leaves a DOCTYPE in %s alone', (_label, xml) => {
+    expect(refused(xml)).not.toThrow();
+  });
+
+  it('reads an iCloud listing whose event carries an HTML document (#73)', () => {
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'BEGIN:VEVENT',
+      'UID:booking',
+      'X-ALT-DESC;FMTTYPE=text/html:<!DOCTYPE html><html><body>Hi</body></html>',
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+    const [entry] = parseMultiStatus(
+      `<?xml version="1.0" encoding="UTF-8"?>
+<multistatus xmlns="DAV:"><response><href>/c/1.ics</href><propstat><prop><getetag>"1"</getetag><calendar-data xmlns="urn:ietf:params:xml:ns:caldav"><![CDATA[${ics}]]></calendar-data></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>`,
+      'a REPORT'
+    );
+    // The parser normalises line endings, as XML says it must.
+    expect(entry?.props['calendar-data']).toBe(ics.replaceAll('\r\n', '\n'));
+  });
+
+  it('still lets the parser refuse what the scan stopped at', () => {
+    for (const xml of [
+      `<multistatus xmlns="DAV:"><!-- `,
+      `<multistatus xmlns="DAV:"><x><![CDATA[ `,
+    ]) {
+      expect(() => parseMultiStatus(xml, 'a REPORT')).toThrow(
+        /did not return parseable XML/
+      );
+    }
+  });
+});
+
+/**
+ * The parser behaviours the guard mirrors, each pinned with the expansion it
+ * leads to when entities are switched on. A parser update that changes one of
+ * them fails here, by name, before the property test has to find it.
+ */
+describe('how fast-xml-parser lexes, as far as the guard relies on it', () => {
+  const reading = new XMLParser({ ...PARSER_OPTIONS, processEntities: true });
+  const expands = (xml: string): boolean =>
+    JSON.stringify(reading.parse(xml)).includes('EXPANDED');
+
+  it.each([
+    ['reads a DTD inside the root element', `<m>${DTD}<x>&e;</x></m>`, true],
+    [
+      'reads `<!D` followed by OCTYPE and anything',
+      '<!DOCTYPEm [<!ENTITY e "EXPANDED">]><m>&e;</m>',
+      true,
+    ],
+    [
+      'skips quoted values in a start tag',
+      `<m><x a="<!--"/>${DTD}<y>&e;</y><z b="-->"/></m>`,
+      true,
+    ],
+    [
+      'skips quoted values in a processing instruction',
+      `<?pi "?>${DTD}" ?><m>&e;</m>`,
+      false,
+    ],
+    ['treats any `<![` as CDATA', `<m><![X[ ${DTD} ]]>&e;</m>`, false],
+    ['skips a comment', `<!-- ${DTD} --><m>&e;</m>`, false],
+    [
+      // Start tags skip quoted values, closing tags do not. Were closing tags
+      // to learn quotes, this DTD would come out of its CDATA section.
+      'ends a closing tag at its first `>`, quotes or not',
+      `<m><x></x a="><![CDATA[">${DTD}]]><y>&e;</y></m>`,
+      false,
+    ],
+    [
+      'skips CDATA inside a stop node',
+      `<m><calendar-data><![CDATA[</calendar-data>${DTD}]]></calendar-data><x>&e;</x></m>`,
+      false,
+    ],
+  ])('%s', (_label, xml, reads) => {
+    expect(readsDtd(xml)).toBe(reads);
+    // Where the reader is reached, entity processing is all that stands
+    // between the document and the expansion the guard exists to prevent.
+    if (reads) expect(expands(xml)).toBe(true);
   });
 });
 
@@ -190,12 +332,11 @@ describe('parsing a multistatus', () => {
     ).toThrow(/DOCTYPE or ENTITY/);
   });
 
-  it('refuses a DOCTYPE inside CDATA as well, which is the documented trade', () => {
-    // The lock scans the raw text, so a literal `<!DOCTYPE` anywhere — even
-    // inside a CDATA section a non-conforming server might use — fails the
-    // document. A conforming server escapes text, and the escaped form
-    // parses; this pins the fail-closed side so it is a decision, not a
-    // surprise.
+  it('reads a DOCTYPE inside CDATA as the text it is, escaped or not', () => {
+    // This used to be pinned the other way, as a trade: the lock scanned the
+    // raw text and refused the document. CDATA is as conforming as escaping,
+    // iCloud uses it, and the trade cost a whole calendar over one HTML
+    // invitation (#73). The lock now skips what the parser skips.
     expect(() =>
       parseMultiStatus(
         '<multistatus xmlns="DAV:"><response><href>/x</href><propstat><prop>' +
@@ -203,7 +344,7 @@ describe('parsing a multistatus', () => {
           '<status>HTTP/1.1 200 OK</status></propstat></response></multistatus>',
         'a probe'
       )
-    ).toThrow(/DOCTYPE or ENTITY/);
+    ).not.toThrow();
     const escaped = parseMultiStatus(
       '<multistatus xmlns="DAV:"><response><href>/x</href><propstat><prop>' +
         '<displayname>&lt;!DOCTYPE html&gt;</displayname></prop>' +
