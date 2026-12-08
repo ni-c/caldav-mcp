@@ -347,11 +347,16 @@ containers and calls every tool in the catalogue. See
 
 ## Releasing
 
-1. Move the `[Unreleased]` entries in `CHANGELOG.md` under the new version.
-2. Bump `version` in `package.json`.
+1. On a `release/X.Y.Z` branch, move the `[Unreleased]` entries in
+   `CHANGELOG.md` under `## [X.Y.Z] - YYYY-MM-DD` and add its
+   `[X.Y.Z]:` link to the release tag.
+2. `npm version X.Y.Z --no-git-tag-version` (bumps `package.json` and the lock
+   file).
 3. `npm run lint && npm run typecheck && npm run build && npm run test:coverage`
-4. Commit, then a signed annotated tag: `git tag -s vX.Y.Z -m "vX.Y.Z"`
-5. `git push origin main vX.Y.Z`
+4. Commit as `Release X.Y.Z`, open a pull request and merge it once CI is
+   green. `main` only changes through pull requests.
+5. On the merge commit, a signed annotated tag:
+   `git tag -s vX.Y.Z -m "caldav-mcp X.Y.Z"`, then `git push origin vX.Y.Z`.
 
 The tag runs the release workflow: npm with provenance through Trusted
 Publishing, a multi-arch image to GHCR with an SBOM, a GitHub release built from
